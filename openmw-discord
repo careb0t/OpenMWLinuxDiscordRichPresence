@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+import os, sys, json, struct, socket, subprocess, time, uuid, signal, threading, re
+
+SOCKET_PATH = os.path.join(
+    os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'),
+    'discord-ipc-0'
+)
+LOG_PATH = os.path.expanduser('~/.local/share/openmw/openmw.log')
+
+APP_ID = "451539197044719616"  # The Elder Scrolls III: Morrowind (Discord's own ID)
+
+# Set these to asset keys or image URLs once uploaded to your Discord application.
+# Leave empty to omit the image from the presence.
+LARGE_IMAGE = ""  # character portrait
+SMALL_IMAGE = ""  # class icon
+LARGE_TEXT  = "The Elder Scrolls III: Morrowind"
+
+# Path to the OpenMW binary or AppImage. Defaults to 'openmw' on PATH.
+# Override with the OPENMW_BIN environment variable, e.g.:
+#   OPENMW_BIN=/path/to/OpenMW.AppImage openmw-discord %command%
+OPENMW_BIN = os.environ.get('OPENMW_BIN', 'openmw')
+
+
+def pack(op, data):
+    payload = json.dumps(data).encode()
+    return struct.pack('<II', op, len(payload)) + payload
+
+
+def unpack(sock):
+    header = b''
+    while len(header) < 8:
+        chunk = sock.recv(8 - len(header))
+        if not chunk:
+            raise ConnectionError("socket closed")
+        header += chunk
+    op, length = struct.unpack('<II', header)
+    data = b''
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            raise ConnectionError("socket closed")
+        data += chunk
+    return op, json.loads(data)
+
+
+def openmw_pid():
+    r = subprocess.run(['pgrep', '-x', 'openmw'], capture_output=True, text=True)
+    if r.returncode == 0:
+        return int(r.stdout.strip().split('\n')[0])
+    return None
+
+
+def build_activity(start_ms, state):
+    activity = {
+        "application_id": APP_ID,
+        "name": "The Elder Scrolls III: Morrowind",
+        "timestamps": {"start": start_ms},
+    }
+    if state:
+        activity["details"] = f"{state['name']}  ·  {state['race']} {state['class']}  ·  Level {state['level']}"
+        activity["state"] = state['location']
+    if LARGE_IMAGE:
+        activity["assets"] = {"large_image": LARGE_IMAGE, "large_text": LARGE_TEXT}
+        if SMALL_IMAGE and state:
+            activity["assets"]["small_image"] = SMALL_IMAGE
+            activity["assets"]["small_text"] = state['class']
+    return activity
+
+
+def send_activity(sock, pid, start_ms, state):
+    sock.send(pack(1, {
+        "cmd": "SET_ACTIVITY",
+        "args": {"pid": pid, "activity": build_activity(start_ms, state)},
+        "nonce": str(uuid.uuid4())
+    }))
+
+
+def parse_log_line(line):
+    match = re.search(r'\[DISCORD\] (.+)', line)
+    if not match:
+        return None
+    parts = {}
+    for item in match.group(1).split('|'):
+        if '=' in item:
+            key, val = item.split('=', 1)
+            parts[key.strip()] = val.strip()
+    return parts if {'name', 'race', 'class', 'level', 'location'} <= parts.keys() else None
+
+
+def tail_log(state, state_lock, state_updated, stop_event):
+    try:
+        with open(LOG_PATH, 'r', errors='replace') as f:
+            f.seek(0, 2)
+            while not stop_event.is_set():
+                line = f.readline()
+                if not line:
+                    time.sleep(0.5)
+                    continue
+                parsed = parse_log_line(line)
+                if parsed:
+                    with state_lock:
+                        state[0] = parsed
+                    state_updated.set()
+    except Exception as e:
+        print(f"openmw-discord: log tailer error: {e}", file=sys.stderr)
+
+
+def uninstall():
+    script = os.path.realpath(__file__)
+    stale_conf = os.path.expanduser('~/.config/user-tmpfiles.d/discord-rpc.conf')
+    removed = []
+    if os.path.exists(stale_conf):
+        os.remove(stale_conf)
+        removed.append(stale_conf)
+    print("openmw-discord: removed:", ', '.join(removed) if removed else '(nothing extra to remove)')
+    print()
+    print("To finish reverting, do two things:")
+    print("  1. In Steam, change the launch command back to:  /usr/bin/openmw %command%")
+    print(f"  2. Delete this script:  rm {script}")
+    print()
+    print("(The script can't delete itself while running, so step 2 is manual.)")
+
+
+def main():
+    if '--uninstall' in sys.argv:
+        uninstall()
+        sys.exit(0)
+
+    openmw_proc = None
+
+    pid = openmw_pid()
+    if pid is None:
+        openmw_proc = subprocess.Popen([OPENMW_BIN] + sys.argv[1:])
+        pid = openmw_proc.pid
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(SOCKET_PATH)
+    except (FileNotFoundError, ConnectionRefusedError):
+        print(f"openmw-discord: Discord IPC socket not found at {SOCKET_PATH}.\n"
+              f"Is Vesktop running with Rich Presence enabled?", file=sys.stderr)
+        if openmw_proc:
+            openmw_proc.wait()
+        sys.exit(1)
+
+    # Handshake
+    sock.send(pack(0, {"v": 1, "client_id": APP_ID}))
+    sock.settimeout(5)
+    try:
+        unpack(sock)  # READY
+    except Exception as e:
+        print(f"openmw-discord: handshake failed: {e}", file=sys.stderr)
+        sock.close()
+        if openmw_proc:
+            openmw_proc.wait()
+        sys.exit(1)
+
+    start_ms = int(time.time() * 1000)
+    player_state = [None]
+    state_lock = threading.Lock()
+    state_updated = threading.Event()
+    stop_event = threading.Event()
+
+    # Set initial activity (no player info yet)
+    send_activity(sock, pid, start_ms, None)
+    try:
+        unpack(sock)
+    except Exception:
+        pass
+
+    print(f"openmw-discord: rich presence active (OpenMW PID {pid})")
+
+    threading.Thread(
+        target=tail_log,
+        args=(player_state, state_lock, state_updated, stop_event),
+        daemon=True
+    ).start()
+
+    def cleanup(sig=None, frame=None):
+        stop_event.set()
+        try:
+            sock.settimeout(3)
+            sock.send(pack(1, {
+                "cmd": "SET_ACTIVITY",
+                "args": {"pid": pid, "activity": None},
+                "nonce": str(uuid.uuid4())
+            }))
+            unpack(sock)
+        except Exception:
+            pass
+        sock.close()
+        if openmw_proc:
+            openmw_proc.terminate()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, cleanup)
+    signal.signal(signal.SIGTERM, cleanup)
+
+    sock.settimeout(2.0)
+    while True:
+        if openmw_proc is not None:
+            ret = openmw_proc.poll()
+            if ret is not None:
+                break
+        elif openmw_pid() != pid:
+            break
+
+        # Push updated player state if the log tailer found new data
+        if state_updated.is_set():
+            state_updated.clear()
+            with state_lock:
+                current_state = player_state[0]
+            send_activity(sock, pid, start_ms, current_state)
+
+        try:
+            op, data = unpack(sock)
+            if op == 3:  # PING → PONG
+                sock.send(pack(4, data))
+        except socket.timeout:
+            pass
+        except Exception:
+            break
+
+    cleanup()
+
+
+if __name__ == '__main__':
+    main()
