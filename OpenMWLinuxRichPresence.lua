@@ -4,6 +4,28 @@ local world = require("openmw.world")
 local INTERVAL = 5
 local elapsed = 0
 
+-- Morrowind race IDs → Tamrielic lore names
+local RACE_NAMES = {
+    ["argonian"] = "Argonian",
+    ["breton"]   = "Breton",
+    ["dark elf"] = "Dunmer",
+    ["high elf"] = "Altmer",
+    ["imperial"] = "Imperial",
+    ["khajiit"]  = "Khajiit",
+    ["nord"]     = "Nord",
+    ["orc"]      = "Orsimer",
+    ["redguard"] = "Redguard",
+    ["wood elf"] = "Bosmer",
+}
+
+-- Capitalises the first letter of each word; apostrophes are treated as
+-- interior word characters so "Ald'ruhn" stays "Ald'ruhn", not "Ald'Ruhn".
+local function titleCase(str)
+    return (str:lower():gsub("(%a)([%w']*)", function(first, rest)
+        return first:upper() .. rest
+    end))
+end
+
 local function getPresence()
     local ok, result = pcall(function()
         local player = world.players[1]
@@ -16,12 +38,25 @@ local function getPresence()
         local raceRec  = types.NPC.races.records[npcRec.race]
 
         local region = cell.region
-        local location = cell.isExterior and (region ~= "" and region or "Wilderness") or cell.name
+        local rawLocation
+        if cell.isExterior then
+            -- Named exterior cells (towns, cities) have cell.name set; unnamed cells do not
+            rawLocation = cell.name ~= "" and cell.name
+                or (region ~= "" and region or "Wilderness")
+        else
+            rawLocation = cell.name
+        end
+        local location = titleCase(rawLocation)
+
+        local raceId = npcRec.race:lower()
+        local race = RACE_NAMES[raceId]
+            or (raceRec and raceRec.name and titleCase(raceRec.name))
+            or titleCase(npcRec.race)
 
         return {
             name     = npcRec.name,
-            race     = raceRec  and raceRec.name  or npcRec.race,
-            class    = classRec and classRec.name or npcRec.class,
+            race     = race,
+            class    = classRec and titleCase(classRec.name) or titleCase(npcRec.class),
             level    = types.Actor.stats.level(player).current,
             location = location,
         }

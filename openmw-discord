@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-import os, sys, json, struct, socket, subprocess, time, uuid, signal, threading, re
+import os, sys, json, struct, socket, subprocess, time, uuid, signal, threading, re, shlex
 
 SOCKET_PATH = os.path.join(
     os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'),
     'discord-ipc-0'
 )
-LOG_PATH = os.path.expanduser('~/.local/share/openmw/openmw.log')
+LOG_PATH = os.path.expanduser('~/.config/openmw/openmw.log')
 
 APP_ID = "451539197044719616"  # The Elder Scrolls III: Morrowind (Discord's own ID)
 
@@ -15,9 +15,11 @@ LARGE_IMAGE = ""  # character portrait
 SMALL_IMAGE = ""  # class icon
 LARGE_TEXT  = "The Elder Scrolls III: Morrowind"
 
-# Path to the OpenMW binary or AppImage. Defaults to 'openmw' on PATH.
-# Override with the OPENMW_BIN environment variable, e.g.:
+# Command used to launch OpenMW. Defaults to the 'openmw' binary on PATH
+# (the native package). Override with the OPENMW_BIN environment variable to
+# fall back to an AppImage, Flatpak, or other alternate build, e.g.:
 #   OPENMW_BIN=/path/to/OpenMW.AppImage openmw-discord %command%
+#   OPENMW_BIN="flatpak run org.openmw.OpenMW" openmw-discord %command%
 OPENMW_BIN = os.environ.get('OPENMW_BIN', 'openmw')
 
 
@@ -44,10 +46,40 @@ def unpack(sock):
 
 
 def openmw_pid():
+    own = os.getpid()
+    # Fast path: exact process name (native package installs)
     r = subprocess.run(['pgrep', '-x', 'openmw'], capture_output=True, text=True)
     if r.returncode == 0:
-        return int(r.stdout.strip().split('\n')[0])
+        for p in r.stdout.strip().split('\n'):
+            if p.strip() and int(p.strip()) != own:
+                return int(p.strip())
+    # Fallback: scan /proc exe links (handles AppImage mounts and containers)
+    try:
+        for entry in os.scandir('/proc'):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == own:
+                continue
+            try:
+                exe = os.readlink(f'/proc/{pid}/exe')
+                if os.path.basename(exe).lower() == 'openmw':
+                    return pid
+            except OSError:
+                continue
+    except OSError:
+        pass
     return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def build_activity(start_ms, state):
@@ -87,22 +119,57 @@ def parse_log_line(line):
     return parts if {'name', 'race', 'class', 'level', 'location'} <= parts.keys() else None
 
 
-def tail_log(state, state_lock, state_updated, stop_event):
+DEBUG = os.environ.get('OPENMW_DISCORD_DEBUG') == '1'
+LOG_FILE = '/tmp/openmw-discord.log'
+
+def dbg(msg):
+    line = f"openmw-discord [debug]: {msg}"
+    if DEBUG:
+        print(line, file=sys.stderr)
     try:
-        with open(LOG_PATH, 'r', errors='replace') as f:
-            f.seek(0, 2)
-            while not stop_event.is_set():
-                line = f.readline()
-                if not line:
-                    time.sleep(0.5)
-                    continue
-                parsed = parse_log_line(line)
-                if parsed:
-                    with state_lock:
-                        state[0] = parsed
-                    state_updated.set()
-    except Exception as e:
-        print(f"openmw-discord: log tailer error: {e}", file=sys.stderr)
+        with open(LOG_FILE, 'a') as _lf:
+            _lf.write(line + '\n')
+    except Exception:
+        pass
+
+
+def tail_log(state, state_lock, state_updated, stop_event):
+    while not stop_event.is_set():
+        try:
+            dbg(f"opening log: {LOG_PATH}")
+            with open(LOG_PATH, 'r', errors='replace') as f:
+                f.seek(0, 2)
+                fd_ino = os.fstat(f.fileno()).st_ino
+                dbg(f"tailing from byte offset {f.tell()}, inode {fd_ino}")
+                while not stop_event.is_set():
+                    line = f.readline()
+                    if not line:
+                        try:
+                            path_ino = os.stat(LOG_PATH).st_ino
+                            if path_ino != fd_ino:
+                                dbg("log replaced (new inode) — reopening")
+                                break
+                            if os.fstat(f.fileno()).st_size < f.tell():
+                                dbg("log truncated (same inode) — seeking to end")
+                                f.seek(0, 2)
+                        except OSError:
+                            pass
+                        time.sleep(0.5)
+                        continue
+                    parsed = parse_log_line(line)
+                    if parsed:
+                        dbg(f"parsed state: {parsed}")
+                        with state_lock:
+                            state[0] = parsed
+                        state_updated.set()
+                    elif '[DISCORD]' in line:
+                        dbg(f"DISCORD line failed to parse: {line.rstrip()}")
+        except FileNotFoundError:
+            dbg("log not found — waiting")
+            time.sleep(2)
+        except Exception as e:
+            print(f"openmw-discord: log tailer error: {e}", file=sys.stderr)
+            time.sleep(2)
 
 
 def uninstall():
@@ -130,7 +197,7 @@ def main():
 
     pid = openmw_pid()
     if pid is None:
-        openmw_proc = subprocess.Popen([OPENMW_BIN] + sys.argv[1:])
+        openmw_proc = subprocess.Popen(shlex.split(OPENMW_BIN) + sys.argv[1:])
         pid = openmw_proc.pid
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -168,6 +235,7 @@ def main():
     except Exception:
         pass
 
+    dbg(f"script started, OpenMW PID={pid}, log={LOG_PATH}")
     print(f"openmw-discord: rich presence active (OpenMW PID {pid})")
 
     threading.Thread(
@@ -177,6 +245,7 @@ def main():
     ).start()
 
     def cleanup(sig=None, frame=None):
+        dbg("cleanup called — exiting main loop")
         stop_event.set()
         try:
             sock.settimeout(3)
@@ -189,36 +258,53 @@ def main():
         except Exception:
             pass
         sock.close()
-        if openmw_proc:
-            openmw_proc.terminate()
         sys.exit(0)
 
     signal.signal(signal.SIGINT, cleanup)
     signal.signal(signal.SIGTERM, cleanup)
 
+    # Track the real openmw process PID separately from the launcher PID.
+    # AppImage wrappers fork and exit; the child becomes the real game process.
+    real_pid = None if openmw_proc is not None else pid
+
     sock.settimeout(2.0)
     while True:
+        # Process liveness check
         if openmw_proc is not None:
-            ret = openmw_proc.poll()
-            if ret is not None:
+            if openmw_proc.poll() is not None:
+                # Launcher exited — find the real openmw binary via /proc
+                actual = openmw_pid()
+                if actual is None:
+                    dbg("launcher exited and openmw not found — stopping")
+                    break
+                dbg(f"launcher exited; tracking real openmw PID {actual}")
+                real_pid = actual
+                openmw_proc = None
+        elif real_pid is not None:
+            if not pid_alive(real_pid):
+                dbg(f"openmw PID {real_pid} exited — stopping")
                 break
-        elif openmw_pid() != pid:
-            break
+        else:
+            if not pid_alive(pid):
+                break
 
         # Push updated player state if the log tailer found new data
         if state_updated.is_set():
             state_updated.clear()
             with state_lock:
                 current_state = player_state[0]
+            dbg(f"sending activity: {current_state}")
             send_activity(sock, pid, start_ms, current_state)
 
         try:
             op, data = unpack(sock)
+            dbg(f"recv op={op} data={data}")
             if op == 3:  # PING → PONG
                 sock.send(pack(4, data))
         except socket.timeout:
             pass
-        except Exception:
+        except Exception as e:
+            dbg(f"unpack error (breaking loop): {e}")
             break
 
     cleanup()
